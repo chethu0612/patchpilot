@@ -16,7 +16,7 @@ def health():
     return {"status": "ok"}
 
 @app.post("/servers")
-def recive_report(report: ServerReport):
+def receive_report(report: ServerReport):
     servers[report.hostname] = report
     return {"message": "report received", "hostname": report.hostname}
 
