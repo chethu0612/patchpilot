@@ -1,3 +1,7 @@
+from prometheus_client import Gauge
+from prometheus_fastapi_instrumentator import Instrumentator
+
+
 from datetime import datetime
 
 from fastapi import FastAPI
@@ -9,6 +13,12 @@ from api.db import Base, Server, SessionLocal, engine
 app = FastAPI(title="PatchPilot API")
 
 Base.metadata.create_all(engine)
+
+CPU = Gauge("patchpilot_server_cpu_percent", "CPU usage reported by the agent", ["hostname"])
+MEMORY = Gauge("patchpilot_server_memory_percent", "Memory usage reported by the agent", ["hostname"])
+DISK = Gauge("patchpilot_server_disk_percent", "Disk usage reported by the agent", ["hostname"])
+
+Instrumentator().instrument(app).expose(app)
 
 
 class ServerReport(BaseModel):
@@ -40,6 +50,11 @@ def receive_report(report: ServerReport):
         server.disk_percent = report.disk_percent
         server.updated_at = datetime.now()
         session.commit()
+        
+    CPU.labels(hostname=report.hostname).set(report.cpu_percent)
+    MEMORY.labels(hostname=report.hostname).set(report.memory_percent)
+    DISK.labels(hostname=report.hostname).set(report.disk_percent)
+
     return {"message": "report received", "hostname": report.hostname}
 
 
