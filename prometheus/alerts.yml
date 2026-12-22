@@ -1,0 +1,29 @@
+groups:
+  - name: patchpilot
+    rules:
+      - alert: HighCpu
+        expr: patchpilot_server_cpu_percent > 80
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "High CPU on {{ $labels.hostname }}"
+          description: "CPU is {{ $value }}% for more than 1 minute."
+
+      - alert: HighDisk
+        expr: patchpilot_server_disk_percent > 90
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Disk almost full on {{ $labels.hostname }}"
+          description: "Disk is {{ $value }}% used."
+
+      - alert: ApiDown
+        expr: up{job="patchpilot-api"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "PatchPilot API is down"
+          description: "Prometheus cannot scrape the API."
