@@ -22,6 +22,30 @@ services:
     depends_on:
       db:
         condition: service_healthy
+        
+  agent-web-01:
+    build: ./agent
+    hostname: web-01
+    environment:
+      API_BASE: http://api:8000
+    depends_on:
+      - api
+
+  agent-web-02:
+    build: ./agent
+    hostname: web-02
+    environment:
+      API_BASE: http://api:8000
+    depends_on:
+      - api
+
+  agent-web-03:
+    build: ./agent
+    hostname: web-03
+    environment:
+      API_BASE: http://api:8000
+    depends_on:
+      - api
 
   prometheus:
     image: prom/prometheus:v2.55.1
