@@ -1,26 +1,92 @@
-from prometheus_client import Gauge
-from prometheus_fastapi_instrumentator import Instrumentator
-
-
+import os
+import threading
+import time
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 
 from fastapi import FastAPI, HTTPException
+from prometheus_client import Gauge
+from prometheus_fastapi_instrumentator import Instrumentator
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 
 from api.db import Base, Incident, PatchJob, PatchRun, Server, SessionLocal, engine
 
-app = FastAPI(title="PatchPilot API")
+# ---------- Health gate settings ----------
+GATE_SOAK_SECONDS = int(os.getenv("GATE_SOAK_SECONDS", "60"))
+GATE_MAX_CPU = 80
+GATE_MAX_SILENCE_SECONDS = 30
 
+
+def check_health_gates():
+    with SessionLocal() as session:
+        runs = session.scalars(select(PatchRun).where(PatchRun.status == "verifying")).all()
+        now = datetime.now(timezone.utc)
+
+        for run in runs:
+            canary_job = session.scalars(
+                select(PatchJob).where(PatchJob.run_id == run.id, PatchJob.wave == 0)
+            ).first()
+            if (now - canary_job.finished_at).total_seconds() < GATE_SOAK_SECONDS:
+                continue
+
+            reasons = []
+            server = session.get(Server, run.canary)
+            silence = (now.replace(tzinfo=None) - server.updated_at).total_seconds()
+            if silence > GATE_MAX_SILENCE_SECONDS:
+                reasons.append(f"canary silent for {int(silence)}s")
+            elif server.cpu_percent > GATE_MAX_CPU:
+                reasons.append(f"canary CPU {server.cpu_percent}% > {GATE_MAX_CPU}%")
+
+            critical = session.scalars(
+                select(Incident).where(Incident.status == "open", Incident.severity == "critical")
+            ).first()
+            if critical is not None:
+                reasons.append(f"open critical incident: {critical.alertname}")
+
+            waiting = session.scalars(
+                select(PatchJob).where(PatchJob.run_id == run.id, PatchJob.status == "waiting")
+            ).all()
+            if reasons:
+                run.status = "halted"
+                run.halt_reason = "; ".join(reasons)
+                for job in waiting:
+                    job.status = "skipped"
+            else:
+                run.status = "running"
+                for job in waiting:
+                    job.status = "queued"
+
+        session.commit()
+
+
+def gate_loop():
+    while True:
+        try:
+            check_health_gates()
+        except Exception as error:
+            print(f"Health gate check failed: {error}")
+        time.sleep(10)
+
+
+@asynccontextmanager
+async def lifespan(app):
+    threading.Thread(target=gate_loop, daemon=True).start()
+    yield
+
+
+# ---------- App setup ----------
+app = FastAPI(title="PatchPilot API", lifespan=lifespan)
 Base.metadata.create_all(engine)
 
-CPU = Gauge("patchpilot_server_cpu_percent", "CPU usage reported by the agent", ["hostname"])
-MEMORY = Gauge("patchpilot_server_memory_percent", "Memory usage reported by the agent", ["hostname"])
-DISK = Gauge("patchpilot_server_disk_percent", "Disk usage reported by the agent", ["hostname"])
+CPU = Gauge("patchpilot_server_cpu_percent", "CPU usage percent", ["hostname"])
+MEMORY = Gauge("patchpilot_server_memory_percent", "Memory usage percent", ["hostname"])
+DISK = Gauge("patchpilot_server_disk_percent", "Disk usage percent", ["hostname"])
 
 Instrumentator().instrument(app).expose(app)
 
 
+# ---------- Models ----------
 class ServerReport(BaseModel):
     hostname: str
     cpu_percent: float
@@ -28,8 +94,13 @@ class ServerReport(BaseModel):
     disk_percent: float
 
 
-class ServerOut(ServerReport):
+class ServerOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
+
+    hostname: str
+    cpu_percent: float
+    memory_percent: float
+    disk_percent: float
     updated_at: datetime
 
 
@@ -66,11 +137,13 @@ class JobResult(BaseModel):
     output: str = ""
 
 
+# ---------- Health ----------
 @app.get("/health")
 def health():
     return {"status": "ok"}
 
 
+# ---------- Servers ----------
 @app.post("/servers")
 def receive_report(report: ServerReport):
     with SessionLocal() as session:
@@ -78,17 +151,17 @@ def receive_report(report: ServerReport):
         if server is None:
             server = Server(hostname=report.hostname)
             session.add(server)
+
         server.cpu_percent = report.cpu_percent
         server.memory_percent = report.memory_percent
         server.disk_percent = report.disk_percent
-        server.updated_at = datetime.now()
+        server.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
         session.commit()
-        
+
     CPU.labels(hostname=report.hostname).set(report.cpu_percent)
     MEMORY.labels(hostname=report.hostname).set(report.memory_percent)
     DISK.labels(hostname=report.hostname).set(report.disk_percent)
-
-    return {"message": "report received", "hostname": report.hostname}
+    return {"message": f"Report received from {report.hostname}"}
 
 
 @app.get("/servers", response_model=list[ServerOut])
@@ -97,6 +170,7 @@ def list_servers():
         return session.scalars(select(Server)).all()
 
 
+# ---------- Alerts and incidents ----------
 @app.post("/alerts")
 def receive_alerts(payload: AlertmanagerWebhook):
     with SessionLocal() as session:
@@ -133,7 +207,7 @@ def list_incidents():
         ).all()
 
 
-
+# ---------- Patch runs ----------
 @app.post("/patch-runs")
 def create_patch_run(request: PatchRunCreate):
     with SessionLocal() as session:
@@ -193,10 +267,10 @@ def job_result(job_id: int, result: JobResult):
 
         if job.wave == 0:
             if result.success:
-                for other in waiting:
-                    other.status = "queued"
+                run.status = "verifying"
             else:
                 run.status = "halted"
+                run.halt_reason = "canary patch failed"
                 for other in waiting:
                     other.status = "skipped"
 
@@ -227,6 +301,7 @@ def get_patch_run(run_id: int):
             "id": run.id,
             "status": run.status,
             "canary": run.canary,
+            "halt_reason": run.halt_reason,
             "jobs": [
                 {"hostname": j.hostname, "wave": j.wave, "status": j.status, "finished_at": j.finished_at}
                 for j in jobs

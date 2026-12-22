@@ -5,6 +5,9 @@ RUN apt-get update && \
     rm -rf /var/lib/apt/lists/*
 
 WORKDIR /agent
+
+ENV PYTHONUNBUFFERED=1
+
 COPY collector.py agent.py ./
 
 CMD ["python3", "-u", "agent.py"]

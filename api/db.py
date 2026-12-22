@@ -48,6 +48,7 @@ class PatchRun(Base):
     status: Mapped[str] = mapped_column(String)
     canary: Mapped[str] = mapped_column(String)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    halt_reason: Mapped[str | None] = mapped_column(String, nullable=True)
 
 
 class PatchJob(Base):
