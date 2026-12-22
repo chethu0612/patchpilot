@@ -1,3 +1,4 @@
+![CI](https://github.com/chethu0612/patchpilot/actions/workflows/ci.yml/badge.svg)
 # PatchPilot
 
 PatchPilot monitors Linux servers and patches them safely, one step at a time.
