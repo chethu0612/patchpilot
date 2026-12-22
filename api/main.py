@@ -17,6 +17,7 @@ GATE_SOAK_SECONDS = int(os.getenv("GATE_SOAK_SECONDS", "60"))
 GATE_MAX_CPU = 80
 GATE_MAX_SILENCE_SECONDS = 30
 
+JOB_TIMEOUT_SECONDS = int(os.getenv("JOB_TIMEOUT_SECONDS", "1200"))
 
 def check_health_gates():
     with SessionLocal() as session:
@@ -60,10 +61,37 @@ def check_health_gates():
         session.commit()
 
 
+def check_stuck_jobs():
+    with SessionLocal() as session:
+        now = datetime.now(timezone.utc)
+        running = session.scalars(select(PatchJob).where(PatchJob.status == "running")).all()
+
+        for job in running:
+            if (now - job.started_at).total_seconds() < JOB_TIMEOUT_SECONDS:
+                continue
+
+            job.status = "failed"
+            job.output = f"No result after {JOB_TIMEOUT_SECONDS}s, agent presumed dead"
+            job.finished_at = now
+
+            run = session.get(PatchRun, job.run_id)
+            if job.wave == 0 and run.status == "running":
+                run.status = "halted"
+                run.halt_reason = "canary job timed out"
+                waiting = session.scalars(
+                    select(PatchJob).where(PatchJob.run_id == run.id, PatchJob.status == "waiting")
+                ).all()
+                for other in waiting:
+                    other.status = "skipped"
+
+        session.commit()
+
+
 def gate_loop():
     while True:
         try:
             check_health_gates()
+            check_stuck_jobs()
         except Exception as error:
             print(f"Health gate check failed: {error}")
         time.sleep(10)

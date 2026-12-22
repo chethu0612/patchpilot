@@ -16,13 +16,14 @@ services:
   api:
     build: .
     environment:
+      
       DATABASE_URL: postgresql+psycopg://patchpilot:patchpilot@db:5432/patchpilot
     ports:
       - "8000:8000"
     depends_on:
       db:
         condition: service_healthy
-        
+
   agent-web-01:
     build: ./agent
     hostname: web-01
