@@ -1,3 +1,4 @@
+import json
 import os
 import threading
 import time
@@ -10,6 +11,7 @@ from prometheus_fastapi_instrumentator import Instrumentator
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 
+from api.copilot import MODEL, explain_run
 from api.db import Base, Incident, PatchJob, PatchRun, Server, SessionLocal, engine
 
 # ---------- Health gate settings ----------
@@ -18,6 +20,7 @@ GATE_MAX_CPU = 80
 GATE_MAX_SILENCE_SECONDS = 30
 
 JOB_TIMEOUT_SECONDS = int(os.getenv("JOB_TIMEOUT_SECONDS", "1200"))
+
 
 def check_health_gates():
     with SessionLocal() as session:
@@ -335,3 +338,51 @@ def get_patch_run(run_id: int):
                 for j in jobs
             ],
         }
+
+
+# ---------- AI Copilot ----------
+@app.post("/patch-runs/{run_id}/explain")
+def explain_patch_run(run_id: int):
+    with SessionLocal() as session:
+        run = session.get(PatchRun, run_id)
+        if run is None:
+            raise HTTPException(status_code=404, detail="Run not found")
+
+        jobs = session.scalars(
+            select(PatchJob).where(PatchJob.run_id == run_id).order_by(PatchJob.wave, PatchJob.id)
+        ).all()
+        incidents = session.scalars(select(Incident).where(Incident.status == "open")).all()
+
+        data = {
+            "run": {
+                "id": run.id,
+                "status": run.status,
+                "canary": run.canary,
+                "halt_reason": run.halt_reason,
+            },
+            "jobs": [
+                {
+                    "hostname": j.hostname,
+                    "wave": j.wave,
+                    "status": j.status,
+                    "output_tail": (j.output or "")[-800:],
+                }
+                for j in jobs
+            ],
+            "open_incidents": [
+                {"alertname": i.alertname, "severity": i.severity, "summary": i.summary}
+                for i in incidents
+            ],
+        }
+
+    try:
+        explanation = explain_run(json.dumps(data, indent=2))
+    except Exception as error:
+        raise HTTPException(status_code=502, detail=f"Copilot unavailable: {error}")
+
+    return {
+        "run_id": run_id,
+        "model": MODEL,
+        "explanation": explanation,
+        "note": "AI suggestion only. A human must decide.",
+    }
