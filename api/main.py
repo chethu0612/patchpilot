@@ -2,13 +2,13 @@ from prometheus_client import Gauge
 from prometheus_fastapi_instrumentator import Instrumentator
 
 
-from datetime import datetime
+from datetime import datetime, timezone
 
 from fastapi import FastAPI
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import select
 
-from api.db import Base, Server, SessionLocal, engine
+from api.db import Base, Incident, Server, SessionLocal, engine
 
 app = FastAPI(title="PatchPilot API")
 
@@ -31,6 +31,30 @@ class ServerReport(BaseModel):
 class ServerOut(ServerReport):
     model_config = ConfigDict(from_attributes=True)
     updated_at: datetime
+
+
+class AlertItem(BaseModel):
+    status: str
+    labels: dict[str, str]
+    annotations: dict[str, str] = {}
+    startsAt: datetime
+    fingerprint: str
+
+
+class AlertmanagerWebhook(BaseModel):
+    alerts: list[AlertItem]
+
+
+class IncidentOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    alertname: str
+    severity: str
+    summary: str
+    status: str
+    started_at: datetime
+    resolved_at: datetime | None
 
 
 @app.get("/health")
@@ -62,3 +86,39 @@ def receive_report(report: ServerReport):
 def list_servers():
     with SessionLocal() as session:
         return session.scalars(select(Server)).all()
+
+
+@app.post("/alerts")
+def receive_alerts(payload: AlertmanagerWebhook):
+    with SessionLocal() as session:
+        for alert in payload.alerts:
+            incident = session.scalars(
+                select(Incident).where(
+                    Incident.fingerprint == alert.fingerprint,
+                    Incident.status == "open",
+                )
+            ).first()
+
+            if alert.status == "firing" and incident is None:
+                session.add(Incident(
+                    fingerprint=alert.fingerprint,
+                    alertname=alert.labels.get("alertname", "unknown"),
+                    severity=alert.labels.get("severity", "none"),
+                    summary=alert.annotations.get("summary", ""),
+                    status="open",
+                    started_at=alert.startsAt,
+                ))
+            elif alert.status == "resolved" and incident is not None:
+                incident.status = "resolved"
+                incident.resolved_at = datetime.now(timezone.utc)
+
+        session.commit()
+    return {"received": len(payload.alerts)}
+
+
+@app.get("/incidents", response_model=list[IncidentOut])
+def list_incidents():
+    with SessionLocal() as session:
+        return session.scalars(
+            select(Incident).order_by(Incident.id.desc())
+        ).all()
