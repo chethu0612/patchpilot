@@ -1,4 +1,6 @@
 FROM python:3.12-slim
+LABEL org.opencontainers.image.source=https://github.com/chethu0612/patchpilot
+
 
 WORKDIR /app
 
